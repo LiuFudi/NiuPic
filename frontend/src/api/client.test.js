@@ -24,7 +24,7 @@
  */
 
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { api, APIError, getToken, setToken } from './client';
+import { api, APIError, getToken, setToken, APP_TOKEN_HEADER } from './client';
 
 /** 造一个 fetch 响应替身 */
 function mockResponse({ status = 200, body = '', contentType = 'application/json' } = {}) {
@@ -74,12 +74,15 @@ describe('api client 对非 JSON 响应的处理', () => {
     expect(error).toBeInstanceOf(APIError);
     expect(error.code).toBe('GATEWAY_SESSION_INVALID');
     expect(error.message).toContain('飞牛网关会话已失效');
+    // 分类与"能不能自动重试"要一起给出来：会话失效不可重试（只有桌面能签发新凭据）
+    expect(error.data.kind).toBe('SESSION_INVALID');
+    expect(error.data.retryable).toBe(false);
     // 绝不能把 JS 引擎的解析报错原样抛给用户
     expect(error.message).not.toMatch(/is not valid JSON/);
     expect(error.message).not.toMatch(/Unexpected token/);
   });
 
-  it('网关回了桌面网页（HTML）也算这一类，并给出"从桌面图标打开"的指引', async () => {
+  it('网关回了平台网页（HTML）算"应用没就绪"，可自动重试 —— 不再误导用户去重登', async () => {
     globalThis.fetch = vi.fn(async () => mockResponse({
       status: 404,
       body: '<!doctype html><html lang="zh-CN"><head><title>飞牛</title>',
@@ -89,10 +92,12 @@ describe('api client 对非 JSON 响应的处理', () => {
     const error = await api.get('/library').catch((e) => e);
 
     expect(error.code).toBe('GATEWAY_HTML_RESPONSE');
-    expect(error.message).toContain('桌面图标');
+    expect(error.data.kind).toBe('APP_NOT_READY');
+    expect(error.data.retryable).toBe(true);
+    expect(error.message).toContain('还没就绪');
   });
 
-  it('其它非 JSON（比如负载均衡器的纯文本 502）也要给出可读信息', async () => {
+  it('502/503/504 也是"应用没就绪"（按需启动的那几秒），可重试', async () => {
     globalThis.fetch = vi.fn(async () => mockResponse({
       status: 502,
       body: 'Bad Gateway',
@@ -101,9 +106,25 @@ describe('api client 对非 JSON 响应的处理', () => {
 
     const error = await api.get('/library').catch((e) => e);
 
-    expect(error.code).toBe('NON_JSON_RESPONSE');
+    expect(error.code).toBe('GATEWAY_HTML_RESPONSE');
+    expect(error.data.kind).toBe('APP_NOT_READY');
+    expect(error.data.retryable).toBe(true);
     expect(error.message).toContain('502');
-    expect(error.message).toContain('Bad Gateway');
+  });
+
+  it('其它非 JSON（比如限流页）如实报出来，不谎称会话失效、也不自动重试', async () => {
+    globalThis.fetch = vi.fn(async () => mockResponse({
+      status: 429,
+      body: 'too many requests',
+      contentType: 'text/plain',
+    }));
+
+    const error = await api.get('/library').catch((e) => e);
+
+    expect(error.code).toBe('NON_JSON_RESPONSE');
+    expect(error.data.kind).toBe('OTHER');
+    expect(error.data.retryable).toBe(false);
+    expect(error.message).toContain('too many requests');
   });
 
   it('401 + 非 JSON 也必须走登出逻辑（以前解析先抛，这段永远执行不到）', async () => {
@@ -147,6 +168,35 @@ describe('api client 对非 JSON 响应的处理', () => {
     await api.get('/auth/status').catch(() => {});
 
     expect(env.events).not.toContain('auth:unauthorized');
+  });
+
+  it('网关模式下应用 token 不进 Authorization，改用专属头', async () => {
+    globalThis.window.location.pathname = '/app/niupic/';
+    setToken('app-token');
+    globalThis.fetch = vi.fn(async () => mockResponse({
+      status: 200,
+      body: JSON.stringify({ success: true, data: { ok: true } }),
+    }));
+
+    await api.get('/library');
+
+    const options = globalThis.fetch.mock.calls[0][1];
+    expect(options.headers.Authorization).toBeUndefined();
+    expect(options.headers[APP_TOKEN_HEADER]).toBe('app-token');
+  });
+
+  it('端口模式下仍保留 Authorization，兼容非网关客户端', async () => {
+    setToken('app-token');
+    globalThis.fetch = vi.fn(async () => mockResponse({
+      status: 200,
+      body: JSON.stringify({ success: true, data: { ok: true } }),
+    }));
+
+    await api.get('/library');
+
+    const options = globalThis.fetch.mock.calls[0][1];
+    expect(options.headers.Authorization).toBe('Bearer app-token');
+    expect(options.headers[APP_TOKEN_HEADER]).toBeUndefined();
   });
 
   it('正常的 JSON 响应照旧返回 data 字段', async () => {

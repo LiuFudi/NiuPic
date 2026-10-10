@@ -22,6 +22,7 @@ import { useEffect } from 'react';
 import { X, Heart } from 'lucide-react';
 import donateConfig from '../config/donate.json';
 import { DONATE_QR } from '../assets/donateQr.js';
+import { feedbackParts } from '../utils/donateFeedback.js';
 
 /**
  * 打赏入口按钮。移动端与桌面端两套顶栏布局共用一个定义 —— 样式写两份迟早会不一致。
@@ -56,7 +57,8 @@ export default function DonateDialog({ isOpen, onClose }) {
   if (!isOpen) return null;
 
   const codes = (donateConfig.qrcodes || []).filter((item) => DONATE_QR[item.key]);
-  const feedback = Array.isArray(donateConfig.feedback) ? donateConfig.feedback : [];
+  // feedback 是可选字段：旧 donate.json 没有它 → feedbackParts() 返回 []，这里整段不渲染
+  const feedback = feedbackParts(donateConfig);
 
   return (
     <div
@@ -119,11 +121,11 @@ export default function DonateDialog({ isOpen, onClose }) {
             >
               {feedback.map((part, index) => {
                 const accent = part.accent ? 'text-err font-medium' : '';
-                if (part.href) {
+                if (part.url) {
                   return (
                     <a
                       key={index}
-                      href={part.href}
+                      href={part.url}
                       target="_blank"
                       rel="noreferrer"
                       className={`${accent} underline hover:opacity-80`}

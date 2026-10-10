@@ -14,6 +14,10 @@ import { authAPI } from '../api/auth';
 import { setToken } from '../api/client';
 import { useAuthStore } from '../stores/useAuthStore';
 import { withBase } from '../utils/appBase';
+import {
+  FAILURE_ACTION, GATEWAY_FAILURE, autoRecoverSession, canAutoRecoverNow,
+  decideFailureAction, gatewayFailureHint, sleep,
+} from '../utils/gatewayRecovery';
 
 /**
  * 登录页 Logo 的两个候选地址。
@@ -51,24 +55,59 @@ export default function Login() {
     setError('');
 
     try {
-      let result;
-      
-      if (hasPassword) {
-        // 登录
-        result = await authAPI.login(password);
-      } else {
-        // 首次设置密码
-        result = await authAPI.setupPassword(password);
-      }
+      /**
+       * 提交（登录 / 首次设密）。
+       *
+       * 为什么要在这里自己重试：全新安装后头几秒，应用才刚被平台拉起来，
+       * 网关会回 502/503 —— 此时界面文案说"正在自动重试"，但登录页并不会重试，
+       * 用户点了确认只看到一句提示，会以为密码设错了。所以提交动作本身按共用
+       * 时间表退避重试（应用起来之前不打扰用户），`attempt` 显式传递。
+       */
+      const submit = async (attempt = 0) => {
+        try {
+          return hasPassword
+            ? await authAPI.login(password)
+            : await authAPI.setupPassword(password);
+        } catch (err) {
+          const kind = (err && err.data && err.data.kind) || null;
+          const decision = decideFailureAction({ kind, attempt, canRecover: canAutoRecoverNow() });
+
+          if (decision.action === FAILURE_ACTION.RECOVER && autoRecoverSession()) {
+            return null;   // 已发起重载，这一轮就到这里
+          }
+          if (decision.action === FAILURE_ACTION.RETRY) {
+            setError(`应用正在启动，正在自动重试（第 ${decision.attempt} 次）…`);
+            await sleep(decision.delay);
+            return submit(decision.attempt);
+          }
+          throw err;
+        }
+      };
+
+      const result = await submit();
+      if (!result) return;   // 走了"清状态 + 重载"这条路
 
       // 保存 token
       setToken(result.token);
-      
+
       // 更新认证状态（已设置密码 + 已认证）
       setAuthStatus(true, true);
 
     } catch (err) {
-      if (err.status === 401) {
+      const kind = (err && err.data && err.data.kind) || null;
+
+      // 平台网关这条链路失败（会话失效 / 应用刚启动 / 网络不通）：
+      // **不要**把「飞牛网关会话已失效，请重新登录」直接甩在设密码的流程里 ——
+      // 刚装完第一次设密码时最容易撞上，用户会以为是自己密码设错了。
+      // 先自动恢复（地址里还带着桌面签发的一次性凭据时，清掉本机可清状态再重载一次），
+      // 恢复不了再按类型给出准确的下一步。
+      if (kind === GATEWAY_FAILURE.SESSION_INVALID
+        || kind === GATEWAY_FAILURE.APP_NOT_READY
+        || kind === GATEWAY_FAILURE.NETWORK) {
+        if (autoRecoverSession()) return;
+        // 走到这里说明共用时间表已经用完（上面已经重试过若干次）
+        setError(`${gatewayFailureHint(kind)}（已自动重试若干次仍未成功）`);
+      } else if (err.status === 401) {
         // 密码错误，检查是否有剩余尝试次数信息
         if (err.data?.error?.remainingAttempts !== undefined) {
           const remaining = err.data.error.remainingAttempts;

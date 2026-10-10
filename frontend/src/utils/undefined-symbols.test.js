@@ -125,4 +125,11 @@ describe('没有"用了却没定义"的符号', () => {
 
     expect(problems, `\n${problems.join('\n')}`).toEqual([]);
   });
+
+  it('App 的素材库加载失败路径不引用已删除的 maxRetries', () => {
+    // 2.6.2 回归：catch 里删掉了局部变量 maxRetries，却还在日志模板里引用它。
+    // 请求一旦失败就会先抛 ReferenceError，后面的自动重试和会话恢复完全执行不到。
+    const src = stripComments(readFileSync(join(SRC, 'App.jsx'), 'utf8'));
+    expect(src).not.toMatch(/\bmaxRetries\b/);
+  });
 });

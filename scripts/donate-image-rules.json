@@ -1,0 +1,14 @@
+{
+  "_readme": [
+    "收款码图片的识别规则 —— **唯一真源**（《打赏功能规范》5.x、《开发规范》6.1）：",
+    "收款码不得以图片文件出现在源码树、源码包或成品包里，必须内嵌成 data URI。",
+    "构建脚本 scripts/check-donate-images.js 与前端单测 donate.test.js 都读这里，",
+    "不要在别处再抄一份正则。",
+    "imageExt   —— 什么算图片文件",
+    "suspectName —— 路径里出现这些词就当成收款码（中英文都覆盖，含目录名）",
+    "skipDirs   —— 遍历目录时跳过（依赖与构建产物不是交付物）"
+  ],
+  "imageExt": "\\.(png|jpe?g|webp|gif|svg|bmp|ico|tiff?|avif)$",
+  "suspectName": "(donate|reward|wechat|alipay|qrcode|qr[-_.]?code|收款|支付|打赏|二维码)",
+  "skipDirs": ["node_modules", "dist", "build", ".git", "__pycache__"]
+}

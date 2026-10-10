@@ -13,6 +13,7 @@
 const jwt = require('jsonwebtoken');
 
 const TOKEN_EXPIRY = '30d'; // Token 有效期 30 天
+const APP_TOKEN_HEADER = 'x-niupic-token';
 
 /**
  * 生成 JWT Token
@@ -83,15 +84,17 @@ function createAuthMiddleware(getPasswordHash, getJwtSecret) {
       });
     }
 
-    // 凭据来源：Authorization: Bearer（API 客户端）或 HttpOnly Cookie（浏览器）。
+    // 凭据来源：应用专属头（网关模式）、Authorization: Bearer（API/端口模式）
+    // 或 HttpOnly Cookie（浏览器图片请求）。
     // 为什么必须有 Cookie 这条路：界面里的图片是 <img src="/api/image/...">，
     // 这种请求带不上自定义 Header —— 以前正是因为带不上才把图片接口设成免鉴权。
     // 用 Cookie 之后图片请求自动带上凭据，接口就能和其他接口一样要求登录。
-    let token = null;
+    let token = req.headers[APP_TOKEN_HEADER] || null;
     const authHeader = req.headers.authorization;
-    if (authHeader && authHeader.startsWith('Bearer ')) {
+    if (!token && authHeader && authHeader.startsWith('Bearer ')) {
       token = authHeader.substring(7);
-    } else {
+    }
+    if (!token) {
       token = readTokenCookie(req.headers.cookie);
     }
 
@@ -167,5 +170,6 @@ module.exports = {
   setTokenCookie,
   clearTokenCookie,
   readTokenCookie,
-  TOKEN_COOKIE
+  TOKEN_COOKIE,
+  APP_TOKEN_HEADER
 };

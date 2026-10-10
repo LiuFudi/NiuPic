@@ -9,8 +9,8 @@
  * 文件操作 API 客户端
  */
 
-import { api, getToken } from './client';
-import { apiBase } from '../utils/appBase.js';
+import { api, getToken, APP_TOKEN_HEADER } from './client';
+import { appBase, apiBase } from '../utils/appBase.js';
 import axios from 'axios';
 
 // ⚠️ 上传用 axios（要进度回调），不走 client.js，所以这里**必须自己**用 apiBase()。
@@ -136,11 +136,13 @@ export const fileAPI = {
       formData.append('files', file);
     }
 
-    // 使用 Axios 处理上传（支持进度回调），手动添加 Authorization 头
+    // 使用 Axios 处理上传（支持进度回调）。网关下应用 JWT 用专属头，
+    // 避免和飞牛网关自己的 Authorization 校验冲突。
     const token = getToken();
     const headers = {};
     if (token) {
-      headers.Authorization = `Bearer ${token}`;
+      if (appBase()) headers[APP_TOKEN_HEADER] = token;
+      else headers.Authorization = `Bearer ${token}`;
     }
 
     const response = await axios.post(`${apiBase()}/upload`, formData, {

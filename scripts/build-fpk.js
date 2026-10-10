@@ -35,6 +35,8 @@
 'use strict';
 
 const { spawnSync } = require('child_process');
+const { writeZipFromDir } = require('./lib/zip');
+const { listArchiveEntries, listFpkEntries } = require('./lib/archive');
 const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
@@ -407,16 +409,273 @@ function readManifestVersion() {
   return line.split('=')[1].trim();
 }
 
+/** 读 manifest 里某个字段的值（去掉首尾空白与 fnpack 追加的三引号） */
+function readManifestField(field, manifestText = null) {
+  const text = manifestText ?? fs.readFileSync(path.join(PACK_DIR, 'manifest'), 'utf8');
+  const line = text.split(/\r?\n/).find((l) => new RegExp(`^${field}\\s*=`).test(l));
+  if (!line) return null;
+  return line.slice(line.indexOf('=') + 1).trim().replace(/^"""|"""$/g, '').trim();
+}
+
+/** 列出 tar/tar.gz/zip 的条目名（bsdtar 在 Windows 与 Linux 都有） */
+/**
+ * 读包内条目：**共用 scripts/lib/archive.js**（zip / tar / tar.gz / fpk 都认）。
+ *
+ * 这里原来自己写了一份"只认 tar"的实现，2.6.2 把源码包改成真 zip 之后，
+ * `assertNoDistInside` 第一个炸 —— 报的还是"读不出包内条目"，看着像包坏了。
+ * 同一件事写两遍的代价，这次是构建直接失败。
+ */
+function archiveEntries(file) {
+  const result = /\.fpk$/i.test(file) ? listFpkEntries(file) : listArchiveEntries(file);
+  if (!result.entries) fail(`读不出包内条目：${file}（${result.error}）`);
+  return result.entries;
+}
+
+/**
+ * 校验包内 manifest 的 desc / changelog **没有被 fnpack 截断**。
+ *
+ * 实测（fnpack 1.2.3）：字段值里出现 `;` 或 `#` 时，fnpack 会把它们当行内注释，
+ * 后面的内容整段丢掉 —— 2.5.5 的 changelog 就在「文件名含 # ? %」处被砍断，
+ * 应用中心里那句更新说明是断的（源码里好好的，只有包内被截）。
+ * 这里拿"包内值 == 源码值"做判据：被截断时包内值必然是源码值的前缀。
+ */
+function verifyPackagedManifest(fpkPath) {
+  const packagedText = spawnSync('tar', ['-xzOf', fpkPath, 'manifest'], { encoding: 'utf8' }).stdout || '';
+  if (!packagedText) fail('包内 manifest 读不出来');
+
+  for (const field of ['desc', 'changelog']) {
+    const want = readManifestField(field);
+    if (want === null) continue;
+    const got = readManifestField(field, packagedText);
+    if (got === null) fail(`包内 manifest 缺少 ${field}`);
+    if (got === want) continue;
+
+    if (want.startsWith(got)) {
+      const rest = want.slice(got.length);
+      const badIndex = rest.search(/[;#]/);
+      const badChar = badIndex >= 0 ? rest[badIndex] : '';
+      fail(
+        `包内 manifest 的 ${field} 被 fnpack 截断了（少 ${want.length - got.length} 个字符）\n` +
+        (badChar ? `  截断点是行内注释符 \`${badChar}\` —— 值里不能出现它（换成全角或改写措辞）` : ''),
+      );
+    }
+    fail(`包内 manifest 的 ${field} 与源码不一致（源码 ${want.length} 字 / 包内 ${got.length} 字）`);
+  }
+}
+
+/** 包内不得出现 dist/（规范 2.2.1：dist 一律不进源码包、也不进成品包） */
+function assertNoDistInside(file) {
+  const entries = archiveEntries(file);
+
+  /**
+   * 只盯"**我们自己的**构建产物目录"，别误伤第三方依赖。
+   *
+   * 为什么这么细：这条检查原来只看外层条目 —— 2.6.2 让归档读取器也能读 fpk 内层
+   * `app.tgz` 之后，`server/node_modules/agent-base/dist/src/index.js` 这类
+   * **第三方包自带的 dist/** 一下子全冒出来了（npm 包里 dist/ 再正常不过），
+   * 构建直接失败。规范 2.2.1 管的是"项目自己的 dist/ 不进包"，不是别人的目录结构。
+   */
+  const isOwnDist = (entry) => {
+    const e = String(entry).replace(/\\/g, '/').replace(/^app\.tgz!/, '').replace(/^\.\//, '');
+    if (/(^|\/)node_modules\//.test(e)) return false;
+    const seg = e.split('/').filter(Boolean);
+    if (seg.length === 0) return false;
+    if (seg[0] === 'dist') return true;                                   // fpk 负载顶层
+    if (seg.length > 1 && /^[^/]+-\d+\.\d+\.\d+$/.test(seg[0]) && seg[1] === 'dist') return true; // <项目-版本>/dist
+    return false;
+  };
+
+  const hits = entries.filter(isOwnDist);
+  if (hits.length > 0) {
+    fail(`${path.basename(file)} 里出现了自己的 dist/（规范 2.2.1 不允许）：\n  ${hits.slice(0, 5).join('\n  ')}`);
+  }
+}
+
+// ---------- 源码包（规范 9.4：与成品同源同版本，由构建脚本一起产出）----------
+
+/** 源码包不带这些东西：依赖、构建产物、编辑器与缓存（规范 2.2.1） */
+const SOURCE_EXCLUDE_DIRS = new Set([
+  'node_modules', 'dist', 'build', '.git', '.vscode', '.idea',
+  '__pycache__', '.cache', '.temp', 'coverage',
+]);
+/** 生成物与临时文件不进口牌 */
+const SOURCE_EXCLUDE_FILES = [
+  /\.fpk$/i, /\.log$/i, /\.tmp$/i, /\.pyc$/i, /\.db(-shm|-wal)?$/i,
+  /^Thumbs\.db$/i, /^desktop\.ini$/i, /^\.DS_Store$/i,
+  /^交付说明\.md$/i, /^说明\.md$/i,
+  /^LICENSE\.txt$/i, // 构建期生成（真源是仓库根 LICENSE）
+];
+/**
+ * 按**路径**排除（目录名不够用的情况）：`niupic/app/server` 是构建期组装出来的
+ * 后端负载（里面还有前端产物），`niupic/app/ui/LICENSE.txt` 是协议副本 —— 都不是源码。
+ * 这两处正是 .gitignore 里标了"构建产物/生成物"的路径。
+ */
+const SOURCE_EXCLUDE_PATHS = [
+  'niupic/app/server',
+  'niupic/app/ui/LICENSE.txt',
+];
+
+/**
+ * 手工递归复制（带排除表）。
+ * 不用 fs.cpSync 的原因见文件开头的 copyDir：Node 22 + Windows 上它会 fail-fast 崩进程。
+ */
+function copyTreeForSource(from, to, relBase = '') {
+  fs.mkdirSync(to, { recursive: true });
+  for (const entry of fs.readdirSync(from, { withFileTypes: true })) {
+    const rel = relBase ? `${relBase}/${entry.name}` : entry.name;
+    if (SOURCE_EXCLUDE_PATHS.includes(rel)) continue;
+    if (entry.isDirectory()) {
+      if (SOURCE_EXCLUDE_DIRS.has(entry.name)) continue;
+      copyTreeForSource(path.join(from, entry.name), path.join(to, entry.name), rel);
+    } else if (entry.isFile()) {
+      if (SOURCE_EXCLUDE_FILES.some((re) => re.test(entry.name))) continue;
+      fs.copyFileSync(path.join(from, entry.name), path.join(to, entry.name));
+    }
+    // 软链接一概不复制：源码包里不带链接
+  }
+}
+
+/**
+ * 源码包里的权限按**用途**归一：目录 755、脚本 755、其余 644。
+ *
+ * 为什么不能照抄工作区的位：Windows / VSCode 上复制出来的文件几乎全是 755，
+ * 于是 `README.md`、`.png`、`.js` 会带着可执行位进源码包（"每个 .md 都可执行"）
+ * —— 不影响运行，但和《开发规范》3.3 的"文件 644、脚本 755"不一致，
+ * 而且会让解包出来的人以为这些都是脚本。真需要可执行位的只有平台直接执行的
+ * `niupic/cmd/*` 与 `niupic/wizard/*`，外加 `.sh`。
+ */
+function normalizeStagedModes(root) {
+  const keepExec = (rel) => /^niupic\/(cmd|wizard)\//.test(rel) || /\.sh$/.test(rel);
+  const walk = (dir, relBase) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const rel = relBase ? `${relBase}/${entry.name}` : entry.name;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        fs.chmodSync(full, 0o755);
+        walk(full, rel);
+      } else if (entry.isFile()) {
+        fs.chmodSync(full, keepExec(rel) ? 0o755 : 0o644);
+      }
+    }
+  };
+  walk(root, '');
+}
+
+/**
+ * 产出 `<appname>-<版本>-source.tar.gz` / `.zip`，并当场校验：
+ *   - 不含收款码图片（规范 6.1 / 打赏规范 5.x）
+ *   - 不含 dist/（规范 2.2.1）
+ *   - 顶层只有一个 `<appname>/` 目录（解开就是一个仓库）
+ */
+function buildSourcePackages(appname, version) {
+  const archiveName = `${appname}-${version}`;
+  const treeName = appname;
+  const stageRoot = path.join(BUILD_DIR, 'source-stage');
+  fs.rmSync(stageRoot, { recursive: true, force: true });
+  const staged = path.join(stageRoot, treeName);
+  copyTreeForSource(ROOT, staged);
+  normalizeStagedModes(staged);
+
+  const count = (function walk(dir) {
+    let n = 0;
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      n += e.isDirectory() ? walk(path.join(dir, e.name)) : 1;
+    }
+    return n;
+  })(staged);
+  log(`   暂存 ${treeName}/：${count} 个文件`);
+
+  fs.mkdirSync(DIST_DIR, { recursive: true });
+  const tarPath = path.join(DIST_DIR, `${archiveName}-source.tar.gz`);
+  const zipPath = path.join(DIST_DIR, `${archiveName}-source.zip`);
+  for (const p of [tarPath, zipPath]) fs.rmSync(p, { force: true });
+
+  // 先写到树外再搬进来会踩"读到正在写入的自己"，这里从暂存目录打包，天然避开
+  run('tar', ['-czf', tarPath, '-C', stageRoot, treeName]);
+
+  // zip **必须自己写**：`tar -a -cf x.zip` 在 GNU tar 上产出的是换了扩展名的 tar
+  // （-a 只认 gz/bz2/xz 这些，不认 zip），而 Windows 的 bsdtar 恰好支持 zip ——
+  // 于是"Windows 友好包"在 Linux 上是坏的，且用 tar 去校验它还会自证清白。
+  // 见 scripts/lib/zip.js 顶部注释。固定时间戳 → 同样的树产出同样的包。
+  const zipInfo = writeZipFromDir({ root: staged, topDirName: treeName, outFile: zipPath });
+  log(`   zip 条目 ${zipInfo.entries} 个（真 zip，UTF-8 文件名标志已置位）`);
+
+  for (const p of [tarPath, zipPath]) {
+    assertNoDistInside(p);
+  }
+
+  // 打包格式自检：扩展名会骗人，这里看魔数与条目，不看名字
+  assertArchiveFormats(tarPath, zipPath, treeName);
+
+  run(process.execPath, [path.join(ROOT, 'scripts', 'check-donate-images.js'), tarPath, zipPath], { cwd: ROOT });
+
+  for (const p of [tarPath, zipPath]) {
+    const size = (fs.statSync(p).size / 1024 / 1024).toFixed(2);
+    log(`   ${path.basename(p)}  (${size} MB)`);
+  }
+  return { tarPath, zipPath, count };
+}
+
+/**
+ * 打包格式自检：**看内容，不看扩展名**。
+ *
+ * 起因（2.6.1 实测）：`tar -a -cf x.zip` 在 Linux（GNU tar）上产出的是 tar，
+ * 在 Windows（bsdtar）上产出的是 zip —— 同一份脚本、两种结果，而构建期的
+ * "扫包"用的是同一个 tar 命令，于是校验跟着一起失效。这里钉死三件事：
+ *   · `.tar.gz` 是 gzip 魔数
+ *   · `.zip` 真的是 zip（PK 魔数）**且能被自己的 zip 解析器读出条目**
+ *   · 两个包的条目名集合一致（只差压缩方式，内容应当同源）
+ */
+function assertArchiveFormats(tarPath, zipPath, dirName) {
+  const gz = fs.readFileSync(tarPath).subarray(0, 2);
+  if (!(gz[0] === 0x1f && gz[1] === 0x8b)) {
+    fail(`${path.basename(tarPath)} 不是 gzip（前两字节 ${gz.toString('hex')}）`);
+  }
+
+  // 先看魔数：扩展名会骗人（`tar -a -cf x.zip` 在 Linux 上产出的就是换了名字的 tar）
+  const head = fs.readFileSync(zipPath).subarray(0, 4);
+  if (!(head[0] === 0x50 && head[1] === 0x4b)) {
+    fail(`${path.basename(zipPath)} 不是 zip（前四字节 ${head.toString('hex')}）—— 检查打包命令是否又退回 tar -a`);
+  }
+
+  const zipResult = listArchiveEntries(zipPath);
+  if (!zipResult.entries || zipResult.entries.length === 0) {
+    fail(`${path.basename(zipPath)} 读不出条目：${zipResult.error}`);
+  }
+  const zipEntries = zipResult.entries;
+
+  const tarResult = listArchiveEntries(tarPath);
+  if (!tarResult.entries) fail(`读不出 ${path.basename(tarPath)} 的条目：${tarResult.error}`);
+  const tarEntries = tarResult.entries;
+
+  const key = (list) => list
+    .map((n) => n.replace(/^[^/]+\//, ''))          // 去掉顶层目录名
+    .filter((n) => n.length > 0)
+    .map((n) => (n.endsWith('/') ? n.slice(0, -1) : n))
+    .sort();
+
+  const a = key(tarEntries);
+  const b = key(zipEntries);
+  const onlyTar = a.filter((n) => !b.includes(n));
+  const onlyZip = b.filter((n) => !a.includes(n));
+  if (onlyTar.length || onlyZip.length) {
+    fail(`源码包内容不一致：只在 tar.gz 里 ${onlyTar.length} 个（如 ${onlyTar[0] || '-'}），`
+      + `只在 zip 里 ${onlyZip.length} 个（如 ${onlyZip[0] || '-'}）`);
+  }
+  log(`   自检通过：tar.gz 与 zip 同为 ${a.length} 个条目，${dirName}/ 顶层目录一致`);
+}
+
 // 版本号只能有一处"真源"，但实际必然写在三个地方（包清单、npm 包、变更日志）。
 // 漏改一处就会发出一个版本号自相矛盾的包，所以构建时先交叉校验，直接拦住。
 function checkVersionConsistency() {
   const manifestVersion = readManifestVersion();
 
-  // 上架要求第 6 条：版本号必须是**纯三段数字** x.y.z。
+  // 上架要求第 6 条：正式版本号必须是**纯三段数字** x.y.z。
   // 4 段式无效；`x.y.z-beta` 这种非数字后缀在平台看来和 `x.y.z` 是同一个版本
   // （区分不了、也就升不了级），所以构建期就拦住，别等审核才发现。
-  if (!/^\d+\.\d+\.\d+$/.test(manifestVersion)) {
-    fail(`版本号必须是纯三段式 x.y.z（飞牛应用中心要求），当前是 "${manifestVersion}"`);
+  // `-数字` 只允许用于本人本地测试；正式提交应用中心前必须去掉后缀。
+  if (!/^\d+\.\d+\.\d+(?:-\d+)?$/.test(manifestVersion)) {
+    fail(`版本号必须是 x.y.z，或本人测试用的 x.y.z-数字；当前是 "${manifestVersion}"`);
   }
 
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
@@ -433,7 +692,7 @@ function checkVersionConsistency() {
 }
 
 // ==================== 主流程 ====================
-const TOTAL_STEPS = SKIP_DEPS ? 5 : 7;
+const TOTAL_STEPS = SKIP_DEPS ? 6 : 8;
 
 (async () => {
   const pm = detectPackageManager();
@@ -447,7 +706,9 @@ const TOTAL_STEPS = SKIP_DEPS ? 5 : 7;
 
   // 版本号交叉校验放在最前面：改漏了直接停，不要浪费几分钟构建完才发现
   const version = checkVersionConsistency();
+  const appname = readManifestField('appname') || 'niupic';
   log(`   版本号: ${version}（manifest / package.json / CHANGELOG 一致）`);
+  log(`   产物命名: ${appname}-${version}-x86-fn.fpk`);
 
   // SPDX 头兜底扫描（新增文件最容易漏，见 scripts/check-spdx.js）。
   // 用 process.execPath 而不是 'node'：打包脚本可能跑在 node 不在 PATH 的机器上。
@@ -455,10 +716,13 @@ const TOTAL_STEPS = SKIP_DEPS ? 5 : 7;
 
   // ---------- 1. 构建前端 ----------
   let stepNo = 1;
-  // 收款码要在前端构建**之前**重新编译进源码，否则会发出一个"包内的码"和
-  // assets/donate/ 里对不上的版本 —— 这类不一致肉眼看不出来（《打赏功能规范》5.2）。
-  step(stepNo++, TOTAL_STEPS, '生成内嵌收款码 (donate-qr)');
+  // 收款码：源码树里**不允许**有图片文件，只允许 data URI 内嵌（《打赏规范》5.x / 规范 6.1）。
+  // 有原图（默认放在源码树之外的 /vol1/1000/软件开发/收款码/）就重建，
+  // 没有就校验已内嵌的模块；
+  // 之后再扫一遍源码树，确认没有任何收款码图片混进来。
+  step(stepNo++, TOTAL_STEPS, '收款码内嵌校验（源码树内不得有图片文件）');
   run(process.execPath, [path.join(ROOT, 'scripts', 'make-donate-qr.js')], { cwd: ROOT });
+  run(process.execPath, [path.join(ROOT, 'scripts', 'check-donate-images.js'), ROOT], { cwd: ROOT });
 
   step(stepNo++, TOTAL_STEPS, '构建前端 (Vite)');
   if (SKIP_FRONTEND) {
@@ -676,13 +940,24 @@ const TOTAL_STEPS = SKIP_DEPS ? 5 : 7;
   if (!fs.existsSync(produced)) fail('fnpack 未生成 niupic.fpk');
 
   fs.mkdirSync(DIST_DIR, { recursive: true });
-  const finalName = `niupic_${version}_x86.fpk`;
+  // 交付命名（《通用开发规范》2.1 / 《飞牛fpk开发规范》第九节）：
+  //   <appname>-<版本>-<架构>-<系统>.fpk    → niupic-2.6.1-x86-fn.fpk
+  const finalName = `${appname}-${version}-x86-fn.fpk`;
   const finalPath = path.join(DIST_DIR, finalName);
   fs.rmSync(finalPath, { force: true });
   fs.renameSync(produced, finalPath);
 
   // 权限位后处理 + 自校验（Windows 版 fnpack 会把 cmd/main 写成 0666 → 装上去起不来）
   fixFpkModes(finalPath);
+
+  // 成品包三连检：manifest 没被 fnpack 截断、包内没有 dist/、包内没有收款码图片
+  verifyPackagedManifest(finalPath);
+  assertNoDistInside(finalPath);
+  run(process.execPath, [path.join(ROOT, 'scripts', 'check-donate-images.js'), finalPath], { cwd: ROOT });
+
+  // ---------- 8. 源码包（规范 9.4：与成品同源同版本，由构建脚本一起产出）----------
+  step(stepNo++, TOTAL_STEPS, '生成源码包并校验（不含收款码图片与 dist/）');
+  buildSourcePackages(appname, version);
 
   const size = (fs.statSync(finalPath).size / 1024 / 1024).toFixed(2);
   console.log('\n╔════════════════════════════════════════════════════════════╗');

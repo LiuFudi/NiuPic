@@ -5,7 +5,8 @@
 // License version 3 or (at your option) any later version.
 // See the LICENSE file for the full text.
 
-import { apiBase } from '../utils/appBase.js';
+import { appBase, apiBase } from '../utils/appBase.js';
+import { classifyGatewayFailure, GATEWAY_FAILURE } from '../utils/gatewayRecovery.js';
 
 /**
  * HTTP 客户端
@@ -13,6 +14,7 @@ import { apiBase } from '../utils/appBase.js';
  */
 
 const API_BASE = apiBase();
+export const APP_TOKEN_HEADER = 'X-NiuPic-Token';
 
 /**
  * API 错误类
@@ -51,9 +53,6 @@ function setToken(token) {
 /**
  * 发送请求
  */
-/** 网关/代理在会话失效时返回的固定文案（飞牛平台实测：HTTP 200 + text/plain） */
-const GATEWAY_TOKEN_ERROR = /invalid token/i;
-
 /**
  * 读响应体：**先当文本读，再尝试解析 JSON**。
  *
@@ -85,26 +84,42 @@ async function readBody(response) {
   }
 }
 
-/** 非 JSON 响应该怎么说 —— 分"平台网关拦截"和"其它"两种，文案要能指导下一步 */
+/**
+ * 非 JSON 响应该怎么报 —— 先分类，再给"该做什么"。
+ *
+ * 分类规则只有一处（`utils/gatewayRecovery.js` 的 classifyGatewayFailure）：
+ *   SESSION_INVALID → 平台会话真失效，只有桌面能签发新凭据（不可重试）
+ *   APP_NOT_READY   → 网关 502/503/504 或平台错误页：应用刚被启动，**可以重试**
+ *   NETWORK/OTHER   → 网络不通 / 其它非 JSON，如实报出来
+ *
+ * 2026-09 的两个误报都源于"一律当成会话失效"：刚装完设密码、以及关掉应用再打开时，
+ * 用户看到的是"会话已失效、请重新登录"，而其实只是应用还没起来 —— 见 gatewayRecovery.js。
+ * 错误对象带上 `kind` 与 `retryable`，界面据此决定"自动重试"还是"引导回桌面"。
+ */
 function nonJsonError(response, raw) {
   const snippet = raw.trim().slice(0, 120);
+  const kind = classifyGatewayFailure({ status: response.status, raw: snippet });
 
-  if (GATEWAY_TOKEN_ERROR.test(snippet)) {
+  if (kind === GATEWAY_FAILURE.SESSION_INVALID) {
     return new APIError(
-      '飞牛网关会话已失效，请回到飞牛桌面重新登录后再打开 NiuPic',
+      '飞牛网关会话已失效：平台没有认下这次请求。请回到飞牛桌面，点桌面上的「牛图库」图标重新打开。',
       response.status,
-      { code: 'GATEWAY_SESSION_INVALID', raw: snippet }
+      { code: 'GATEWAY_SESSION_INVALID', kind, retryable: false, raw: snippet }
     );
   }
 
-  // 网关/反向代理返回 HTML（桌面页、错误页）也是这一类：不是我们的接口在应答
-  const looksHtml = /^\s*<!doctype html|^\s*<html/i.test(snippet);
+  if (kind === GATEWAY_FAILURE.APP_NOT_READY) {
+    return new APIError(
+      `NiuPic 服务还没就绪（HTTP ${response.status}）—— 刚安装或刚被启动时会有几秒这样，正在自动重试。`,
+      response.status,
+      { code: 'GATEWAY_HTML_RESPONSE', kind, retryable: true, raw: snippet }
+    );
+  }
+
   return new APIError(
-    looksHtml
-      ? `服务端返回了网页而不是接口数据（HTTP ${response.status}）—— 多半是平台网关把请求拦下了，请从飞牛桌面图标重新打开 NiuPic`
-      : `服务端返回了非 JSON 响应（HTTP ${response.status}）：${snippet || '空内容'}`,
+    `服务端返回了非 JSON 响应（HTTP ${response.status}）：${snippet || '空内容'}`,
     response.status,
-    { code: looksHtml ? 'GATEWAY_HTML_RESPONSE' : 'NON_JSON_RESPONSE', raw: snippet }
+    { code: 'NON_JSON_RESPONSE', kind, retryable: false, raw: snippet }
   );
 }
 
@@ -115,9 +130,11 @@ async function request(url, options = {}) {
     ...options.headers
   };
 
-  // 自动添加 Authorization header
+  // 网关模式下不要使用 Authorization：飞牛网关会把这个头当作平台凭据校验，
+  // 看到应用自己的 JWT 后回 `invalid token`。应用 JWT 改用专属头，Cookie 仍用于图片。
   if (token) {
-    headers.Authorization = `Bearer ${token}`;
+    if (appBase()) headers[APP_TOKEN_HEADER] = token;
+    else headers.Authorization = `Bearer ${token}`;
   }
 
   const config = {
@@ -158,11 +175,11 @@ async function request(url, options = {}) {
       throw error;
     }
 
-    // 网络错误（fetch 本身失败）
+    // 网络错误（fetch 本身失败）：也带上分类，界面据此自动重试（网络抖动不该丢一页报错）
     throw new APIError(
       error.message || 'Network error',
       0,
-      null
+      { code: 'NETWORK_ERROR', kind: GATEWAY_FAILURE.NETWORK, retryable: true }
     );
   }
 }

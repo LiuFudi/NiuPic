@@ -11,7 +11,9 @@
 
 const express = require('express');
 const router = express.Router();
-const { setTokenCookie, clearTokenCookie, readTokenCookie, verifyToken } = require('../middleware/authMiddleware');
+const {
+  setTokenCookie, clearTokenCookie, readTokenCookie, verifyToken, APP_TOKEN_HEADER,
+} = require('../middleware/authMiddleware');
 
 /**
  * GET /api/auth/status
@@ -27,9 +29,9 @@ router.get('/status', async (req, res, next) => {
     // 而 localStorage 里可能没有 token（换了浏览器、清过缓存）。
     // 只看 localStorage 会让这种"其实已经登录"的用户被弹回登录页。
     const authHeader = req.headers.authorization || '';
-    const token = authHeader.startsWith('Bearer ')
-      ? authHeader.substring(7)
-      : readTokenCookie(req.headers.cookie);
+    const token = req.headers[APP_TOKEN_HEADER]
+      || (authHeader.startsWith('Bearer ') ? authHeader.substring(7) : null)
+      || readTokenCookie(req.headers.cookie);
     status.authenticated = !!(status.hasPassword && token && verifyToken(token, authService.getJwtSecret()));
 
     // 同上：这是页面加载后第一个被调用的接口，在这里补发 Cookie 最及时 ——

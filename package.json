@@ -1,6 +1,6 @@
 {
   "name": "niupic",
-  "version": "2.6.0",
+  "version": "2.6.4",
   "private": true,
   "description": "NiuPic - 飞牛 fnOS 上的轻量、快速、稳定的图像素材检索浏览应用（基于 FlyPic 二次开发）",
   "keywords": [
@@ -37,7 +37,8 @@
     "dev": "npm run dev:backend",
     "build:fpk": "node scripts/build-fpk.js",
     "test": "npm --workspace frontend run test",
-    "test:backend": "npm --workspace backend run test"
+    "test:backend": "npm --workspace backend run test",
+    "test:scripts": "node --test scripts/test/*.test.js"
   },
   "devDependencies": {
     "cross-env": "^7.0.3"

@@ -25,6 +25,9 @@ import Header from './components/Header';
 import FilterSortPanel from './components/FilterSortPanel';
 import LibraryMissingModal from './components/LibraryMissingModal';
 import { createLogger } from './utils/logger';
+import {
+  FAILURE_ACTION, autoRecoverSession, canAutoRecoverNow, decideFailureAction, sleep,
+} from './utils/gatewayRecovery';
 
 const logger = createLogger('App');
 
@@ -221,9 +224,14 @@ function App() {
     }
   };
 
+  /**
+   * 加载素材库（含连接重试）。
+   *
+   * `retryCount` 由参数显式传递（与 AuthWrapper 同一套理由：闭包里的计数不会跟着涨）。
+   * 失败分类走 gatewayRecovery 的共用决策：可重试的（应用刚启动 502 / 网络抖动）
+   * 按统一时间表退避重试；会话真失效才交给上层去引导。
+   */
   const loadLibraries = async (retryCount = 0) => {
-    const maxRetries = 5;
-    const retryDelay = 1000; // 1秒
 
     try {
       setConnectionError(null);
@@ -292,26 +300,34 @@ function App() {
       setIsConnecting(false);
       
     } catch (error) {
-      logger.error(`加载素材库失败 (${retryCount + 1}/${maxRetries}):`, error.message);
+      logger.error(`加载素材库失败（第 ${retryCount + 1} 次）:`, error.message);
 
-      // 平台网关会话失效（真机实测：它返回 HTTP 200 + 纯文本 "invalid token"）：
-      // **不要重试、不要闪烁**。重试 5 次只会让界面反复重画，而问题出在会话上，
-      // 后端其实是好的 —— 以前这里会说"请检查后端是否启动"，方向完全错了。
-      if (error.code === 'GATEWAY_SESSION_INVALID' || error.code === 'GATEWAY_HTML_RESPONSE') {
-        setIsConnecting(false);
-        setConnectionError(error.message);
-        return;
+      // 失败分类：以前这里按 error.code 判断，而 `GATEWAY_HTML_RESPONSE` 现在代表
+      // "应用还没就绪（可重试）" —— 于是刚启动那几秒会被当成"会话失效"直接停在错误页，
+      // 文案还写着"正在自动重试"却什么都没重试（用户遇到的"关掉再打开就这样"）。
+      // 现在统一按 kind 决策：可重试的按共用时间表退避，其余交给上层说明页。
+      const kind = (error && error.data && error.data.kind) || null;
+      const decision = decideFailureAction({
+        kind,
+        attempt: retryCount,
+        canRecover: canAutoRecoverNow(),
+      });
+
+      if (decision.action === FAILURE_ACTION.RECOVER) {
+        // 网关会话失效时，用户现在唯一有效的动作是“清掉本页能清的登录痕迹再重载”。
+        // 首次设完密码后正好最容易撞上这一步，因此这里直接自动做，没必要先摆一页错误。
+        if (autoRecoverSession()) return;
       }
 
-      if (retryCount < maxRetries - 1) {
-        // 重试
-        setConnectionError(`连接服务器中... (${retryCount + 1}/${maxRetries})`);
-        setTimeout(() => loadLibraries(retryCount + 1), retryDelay);
-      } else {
-        // 重试次数用完
-        setIsConnecting(false);
-        setConnectionError('无法连接到服务器，请检查后端是否启动');
+      if (decision.action === FAILURE_ACTION.RETRY) {
+        setIsConnecting(true);
+        setConnectionError(`连接服务器中... (第 ${retryCount + 1} 次重试)`);
+        await sleep(decision.delay);
+        return loadLibraries(decision.attempt);
       }
+
+      setIsConnecting(false);
+      setConnectionError(error.message || '无法连接到服务器，请检查后端是否启动');
     }
   };
 

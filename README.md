@@ -3,7 +3,7 @@
 > 为飞牛 fnOS 设计的轻量、快速、稳定的图像素材检索浏览应用。
 > 支持数十万级别图片流畅浏览，非侵入式设计，100% 开源免费。
 
-![版本](https://img.shields.io/badge/version-2.6.0-blue)
+![版本](https://img.shields.io/badge/version-2.6.4-blue)
 ![许可证](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)
 ![平台](https://img.shields.io/badge/platform-fnOS%20x86__64-green)
 
@@ -33,7 +33,7 @@ NiuPic 是在他的成果上继续往前走。原始的架构设计、扫描与�
 |---|---|
 | 品牌 | FlyPic / 飞图 → **NiuPic** |
 | 对外显示名 | **牛图库**（桌面图标 / 应用列表 / 应用中心；界面内显示 `NiuPic`） |
-| 版本 | 1.3.0 → **2.6.0** |
+| 版本 | 1.3.0 → **2.6.4** |
 | 应用 ID | `flypic` → `niupic`（安装目录、数据目录同步变更） |
 | 素材库索引目录 | `.flypic` → `.niupic`（提供迁移脚本，见下） |
 | 权限模型 | 新增。素材库只能从「可访问文件夹」（飞牛应用市场里授权的目录）里选，不再手输路径 |
@@ -98,7 +98,7 @@ NiuPic 沿用了 FlyPic 的索引格式，**旧素材库不用重新扫描、不
 假设你有素材库 `/vol1/1000/Photos`（卷号以你的 NAS 为准，下面统一写 `/vol1`）：
 
 ```bash
-# 1. 安装 NiuPic · 牛图库（应用中心 → 手动安装 → niupic_2.6.0_x86.fpk）
+# 1. 安装 NiuPic · 牛图库（应用中心 → 手动安装 → niupic-2.6.4-x86-fn.fpk）
 # 2. 在 NAS 上以 root 执行迁移脚本（把 .flypic 就地改成 .niupic）
 node /vol1/@appcenter/niupic/server/scripts/migrate-flypic-dir.js /vol1/1000/Photos
 #    有多个素材库就一次传多个路径
@@ -202,8 +202,7 @@ scripts/                构建脚本
 应用界面顶栏搜索栏右侧有一个 ❤ 打赏入口。它是**纯本地**的：
 
 - 不联网、不上报、不统计点击；
-- 打赏完全自愿，**不影响任何功能**，也不会改变软件的任何行为。
-  如果遇到BUG，欢迎前往[Github](https://github.com/LiuFudi/NiuPic)反馈或者添加QQ群：818299505
+- 打赏完全自愿，**不影响任何功能**，也不会改变软件的任何行为。<br />如果遇到BUG，欢迎前往<a href="https://github.com/LiuFudi/NiuPic" style="color:red">Github</a>反馈或者添加<span style="color:red">QQ群：818299505</span>
 
 ## 许可
 

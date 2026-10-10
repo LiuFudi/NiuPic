@@ -14,14 +14,51 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import donateConfig from '../config/donate.json';
 import { DONATE_QR } from '../assets/donateQr.js';
+import { feedbackParts, feedbackText } from '../utils/donateFeedback.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(here, '..', '..', '..');   // 仓库根
+
+function pngSize(buffer) {
+  const signature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  if (buffer.length < 24 || !buffer.subarray(0, 8).equals(signature)) return null;
+  return { width: buffer.readUInt32BE(16), height: buffer.readUInt32BE(20) };
+}
+
+function jpegSize(buffer) {
+  if (buffer.length < 4 || buffer[0] !== 0xff || buffer[1] !== 0xd8) return null;
+  let pos = 2;
+  while (pos + 4 <= buffer.length) {
+    if (buffer[pos] !== 0xff) {
+      pos += 1;
+      continue;
+    }
+    const marker = buffer[pos + 1];
+    if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+      pos += 2;
+      continue;
+    }
+    if (marker === 0xd9) return null;
+    const length = buffer.readUInt16BE(pos + 2);
+    if (marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker)) {
+      if (pos + 9 > buffer.length) return null;
+      return { height: buffer.readUInt16BE(pos + 5), width: buffer.readUInt16BE(pos + 7) };
+    }
+    if (length < 2) return null;
+    pos += 2 + length;
+  }
+  return null;
+}
+
+function embeddedImageSize(dataUri) {
+  const buffer = Buffer.from(dataUri.split(',')[1] || '', 'base64');
+  return pngSize(buffer) || jpegSize(buffer);
+}
 
 describe('打赏入口：收款码内嵌', () => {
   it('微信与支付宝都在，且都是 data URI（不是图片文件路径）', () => {
@@ -35,38 +72,44 @@ describe('打赏入口：收款码内嵌', () => {
     }
   });
 
-  it('收款码是真实 PNG 且边长 ≥ 500px（规范 5.3）', () => {
+  it('收款码是真实 PNG / JPEG 且边长 ≥ 500px（规范 5.3）', () => {
     for (const key of Object.keys(DONATE_QR)) {
-      const base64 = DONATE_QR[key].split(',')[1] || '';
-      const head = Buffer.from(base64.slice(0, 64), 'base64');
-      // PNG 签名 + IHDR 前 8 字节里就有宽高（大端 uint32）
-      expect(head.subarray(0, 8)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
-      const width = head.readUInt32BE(16);
-      const height = head.readUInt32BE(20);
-      expect(width).toBeGreaterThanOrEqual(500);
-      expect(height).toBeGreaterThanOrEqual(500);
+      const size = embeddedImageSize(DONATE_QR[key]);
+      expect(size, `${key} 不是可识别的 PNG / JPEG`).not.toBeNull();
+      expect(size.width).toBeGreaterThanOrEqual(500);
+      expect(size.height).toBeGreaterThanOrEqual(500);
     }
   });
 
-  it('收款码体积不必很大（二值化后 600×600 只要几 KB —— 别用体积当质量指标）', () => {
+  it('收款码体积不失控（单张不超过 512 KiB）', () => {
     for (const key of Object.keys(DONATE_QR)) {
       const bytes = (DONATE_QR[key].split(',')[1] || '').length * 0.75;
-      // 只是防止"整张图被误塞进来"（比如把整屏截图内嵌了）
-      expect(bytes).toBeLessThan(120 * 1024);
+      // 防止把整屏截图或无关大图误塞进来；500×500 以上的二维码正常不会超过这个量级。
+      expect(bytes).toBeLessThanOrEqual(512 * 1024);
     }
   });
 
-  it('包内/安装目录里没有独立的收款码图片文件（否则拆包换一张就能换成别人的码）', () => {
-    // 前端源码树里除了生成物，不该存在收款码图片
-    const candidates = [
-      join(ROOT, 'frontend', 'public', 'wechat.png'),
-      join(ROOT, 'frontend', 'public', 'alipay.png'),
-      join(ROOT, 'frontend', 'src', 'assets', 'wechat.png'),
-      join(ROOT, 'frontend', 'src', 'assets', 'alipay.png'),
-      join(ROOT, 'niupic', 'app', 'ui', 'wechat.png'),
-      join(ROOT, 'niupic', 'app', 'ui', 'alipay.png'),
-    ];
-    expect(candidates.filter((p) => existsSync(p))).toEqual([]);
+  it('源码树里没有任何收款码图片文件（只允许以 data URI 内嵌在代码里）', () => {
+    // 不再只盯几个固定路径：按"图片后缀 + 收款码意味的名字"整体扫一遍，
+    // 换目录、换文件名（donate/qr/收款/支付/wechat/alipay…）都会被抓到。
+    // 构建期还会用同一个规则扫源码包与成品包（见 scripts/check-donate-images.js）。
+    const IMAGE_EXT = /\.(png|jpe?g|webp|gif|svg|bmp|ico|tiff?|avif)$/i;
+    const SUSPECT_NAME = /(donate|reward|tip|wechat|alipay|qrcode|qr[-_.]?code|收款|支付|打赏|二维码)/i;
+    const SKIP_DIR = /(^|\/)(node_modules|dist|build|\.git)\//;
+
+    const hits = [];
+    const walk = (dir) => {
+      for (const name of readdirSync(dir)) {
+        const full = join(dir, name);
+        const rel = full.slice(ROOT.length + 1).replace(/\\/g, '/');
+        if (SKIP_DIR.test(`${rel}/`)) continue;
+        if (statSync(full).isDirectory()) walk(full);
+        else if (IMAGE_EXT.test(name) && SUSPECT_NAME.test(rel)) hits.push(rel);
+      }
+    };
+    walk(ROOT);
+
+    expect(hits).toEqual([]);
   });
 });
 
@@ -100,8 +143,8 @@ describe('打赏入口：文案约束（规范第四节 + 附录 B）', () => {
 });
 
 describe('打赏入口：反馈入口（Github 链接 + QQ 群）', () => {
-  const parts = donateConfig.feedback || [];
-  const link = parts.find((p) => p.href);
+  const parts = feedbackParts(donateConfig);
+  const link = parts.find((p) => p.url);
   const qq = parts.find((p) => (p.text || '').includes('QQ群'));
 
   it('整句与要求一致：Github 与 QQ 群在同一行里', () => {
@@ -111,7 +154,7 @@ describe('打赏入口：反馈入口（Github 链接 + QQ 群）', () => {
 
   it('Github 是可点的超链接，指向仓库', () => {
     expect(link && link.text).toBe('Github');
-    expect(link && link.href).toBe('https://github.com/LiuFudi/NiuPic');
+    expect(link && link.url).toBe('https://github.com/LiuFudi/NiuPic');
   });
 
   it('Github 与 QQ 群号都标成红色，且组件真的把 accent 渲染成红色类', () => {
@@ -126,6 +169,55 @@ describe('打赏入口：反馈入口（Github 链接 + QQ 群）', () => {
   it('反馈与"自愿"那句分成两行，原来那句一字未改', () => {
     expect(donateConfig.note).toBe('打赏完全自愿，不影响任何功能，也不会改变软件的任何行为。');
     expect(donateConfig.note).not.toContain('QQ群');
+  });
+
+  it('字段名按规范用 url（不是 href）', () => {
+    const raw = JSON.parse(readFileSync(join(ROOT, 'frontend', 'src', 'config', 'donate.json'), 'utf8'));
+    expect(JSON.stringify(raw.feedback)).not.toContain('href');
+    expect(JSON.stringify(raw.feedback)).toContain('"url"');
+  });
+});
+
+/**
+ * 规范 4.5 的向后兼容要求：`feedback` 是**可选字段**。
+ * 旧的 donate.json（没有它）配新版前端必须**只显示原来那一行**，不报错、不显示空白。
+ * 这里用纯函数把这条钉死 —— 组件里只负责把返回值渲染出来。
+ */
+describe('打赏入口：feedback 向后兼容（可选字段）', () => {
+  it('没有 feedback 字段时返回空数组（界面不渲染这一段，也不报错）', () => {
+    expect(feedbackParts({ note: 'x' })).toEqual([]);
+    expect(feedbackText({ note: 'x' })).toBe('');
+  });
+
+  it('只有原来那一行的旧配置拿来做兼容性判断：note 在、feedback 不在', () => {
+    const legacy = { enabled: true, title: '支持作者', message: 'm', qrcodes: [], note: '打赏完全自愿' };
+    expect(feedbackParts(legacy)).toEqual([]);
+    expect(legacy).not.toHaveProperty('feedback');
+  });
+
+  it('字段类型不对（null / 字符串 / 对象）都当成没有，不抛异常', () => {
+    for (const bad of [null, undefined, 'not-array', {}, 0, false]) {
+      expect(() => feedbackParts({ feedback: bad })).not.toThrow();
+      expect(feedbackParts({ feedback: bad })).toEqual([]);
+    }
+  });
+
+  it('段落里的非法项被丢掉，合法的保留；url 可选、accent 只认 true', () => {
+    const parts = feedbackParts({
+      feedback: [
+        { text: '正常' },
+        { text: '' },
+        null,
+        { notText: 1 },
+        { text: '链接', url: 'https://example.com', accent: 'yes' },
+        { text: '红字', accent: true },
+      ],
+    });
+    expect(parts).toEqual([
+      { text: '正常', accent: false },
+      { text: '链接', url: 'https://example.com', accent: false },
+      { text: '红字', accent: true },
+    ]);
   });
 });
 

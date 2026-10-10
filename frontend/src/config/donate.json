@@ -25,7 +25,7 @@
   ],
   "feedback": [
     { "text": "如果遇到BUG，欢迎前往" },
-    { "text": "Github", "href": "https://github.com/LiuFudi/NiuPic", "accent": true },
+    { "text": "Github", "url": "https://github.com/LiuFudi/NiuPic", "accent": true },
     { "text": "反馈或者添加" },
     { "text": "QQ群：818299505", "accent": true }
   ]
